@@ -1165,6 +1165,44 @@ func TestReconcileJobWaitsForOldJobManagerPodsBeforeReplacement(t *testing.T) {
 	assert.Assert(t, updated.Status.Components.Job.DeployTime != "")
 }
 
+func TestReconcileJobWaitsForOldJobManagerPodsBeforeReplacementJob(t *testing.T) {
+	// given: a Job mode update with a final savepoint; the old JobManager Job is gone but its pod still exists
+	ctx := context.Background()
+	cluster := newJobManagerDeploymentReconcilerTestCluster(
+		&v1beta1.JobStatus{State: v1beta1.JobStateUpdating, FinalSavepoint: true},
+		v1beta1.RevisionStatus{CurrentRevision: "cluster-current-1", NextRevision: "cluster-next-2"})
+	cluster.Spec.JobManager.DeploymentType = v1beta1.JobManagerDeploymentTypeJob
+	reconciler, fakeClient := newJobManagerDeploymentReconcilerTest(t, cluster, nil, nil)
+	desired := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: "cluster-jobmanager", Namespace: cluster.Namespace},
+		Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{}}},
+		}},
+	}
+	reconciler.desired.Job = desired
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "old-jobmanager", Namespace: cluster.Namespace,
+		Labels: map[string]string{"cluster": cluster.Name, "component": "jobmanager"},
+	}}
+	assert.NilError(t, fakeClient.Create(ctx, pod))
+
+	// when: the job is reconciled while the old pod remains
+	result, err := reconciler.reconcileJob(ctx)
+	assert.NilError(t, err)
+
+	// then: the replacement Job is not created
+	assert.Equal(t, result, requeueResult)
+	assert.Assert(t, apierrors.IsNotFound(fakeClient.Get(ctx, client.ObjectKeyFromObject(desired), &batchv1.Job{})))
+
+	// when: the old pod is removed and the job is reconciled again
+	assert.NilError(t, fakeClient.Delete(ctx, pod))
+	_, err = reconciler.reconcileJob(ctx)
+	assert.NilError(t, err)
+
+	// then: the replacement Job is created
+	assert.NilError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(desired), &batchv1.Job{}))
+}
+
 func TestReconcileJobDeletesJobManagerDeploymentOfStoppedJob(t *testing.T) {
 	// given: a failed job whose cleanup policy removes the JobManager Deployment
 	var cluster = newJobManagerDeploymentReconcilerTestCluster(

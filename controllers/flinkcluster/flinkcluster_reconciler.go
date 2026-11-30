@@ -595,15 +595,15 @@ func (reconciler *ClusterReconciler) reconcileJob(ctx context.Context) (ctrl.Res
 			return ctrl.Result{}, nil
 		}
 
-		// Deployment deletion can complete before its pods terminate. Do not start
+		// Deployment or Job deletion can complete before its pods terminate. Do not start
 		// the replacement with the same job ID while the old JobManager is alive.
-		if isJobManagerDeployment(observed.cluster) && observedSubmitter == nil && reconciler.desired.JmDeployment != nil {
+		if IsApplicationModeCluster(observed.cluster) && observedSubmitter == nil && getDesiredJobWorkload(&reconciler.desired) != nil {
 			podsRemaining, err := reconciler.jobManagerPodsRemaining(ctx)
 			if err != nil {
 				return requeueResult, err
 			}
 			if podsRemaining {
-				log.Info("Waiting for JobManager pods to terminate before creating replacement Deployment")
+				log.Info("Waiting for JobManager pods to terminate before creating replacement JobManager")
 				return requeueResult, nil
 			}
 		}
