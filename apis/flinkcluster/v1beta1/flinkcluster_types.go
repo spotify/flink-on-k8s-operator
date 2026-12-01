@@ -245,7 +245,6 @@ const (
 )
 
 // JobManagerSpec defines properties of JobManager.
-// +kubebuilder:validation:XValidation:rule="(has(self.deploymentType) ? self.deploymentType : 'Job') == (has(oldSelf.deploymentType) ? oldSelf.deploymentType : 'Job')",message="jobManager deploymentType is immutable"
 type JobManagerSpec struct {
 	// _(Optional)_ Defines the JobManager workload's type in application mode: `Job` or `Deployment`. If not specified, the default value is `Job`.
 	// `Deployment` requires Flink 1.15 or later, `spec.job.mode: Application`, high availability, and `spec.job.restartPolicy: Never`.
