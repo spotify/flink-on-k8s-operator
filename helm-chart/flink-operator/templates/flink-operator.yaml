@@ -70,6 +70,7 @@ spec:
             - --zap-devel=false
             - --watch-namespace={{ .Values.watchNamespace.name }}
             - --flink-client-timeout={{ .Values.flinkClientTimeout }}
+            {{- with .Values.extraArgs }}{{ toYaml . | nindent 12 }}{{- end }}
           command:
             - /flink-operator
           image: {{ .Values.operatorImage.name }}

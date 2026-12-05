@@ -28,6 +28,18 @@ The instructions to install the Flink operator chart:
     helm install [RELEASE_NAME] . --set operatorImage.name=[IMAGE_NAME],flinkOperatorNamespace.name=[NAMESPACE_NAME]
     ```
 
+## Setting extra operator arguments
+
+Add flags to the operator container with `extraArgs` in your values file.
+
+```yaml
+extraArgs:
+  - "--zap-log-level=debug"
+  - "--max-concurrent-reconciles=4"
+```
+
+The chart appends these flags after the default operator arguments.
+
 ## Uninstalling the Chart
 
 To uninstall your release:

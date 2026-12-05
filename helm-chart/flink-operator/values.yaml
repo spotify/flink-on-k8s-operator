@@ -9,6 +9,9 @@ watchNamespace:
 # Timeout for Flink REST API requests
 flinkClientTimeout: 30s
 
+# Additional arguments appended to the Flink operator container args.
+extraArgs: []
+
 # The number of replicas of the operator Deployment
 replicas: 1
 
