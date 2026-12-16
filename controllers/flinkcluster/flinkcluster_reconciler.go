@@ -20,6 +20,8 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"regexp"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -606,6 +608,12 @@ func (reconciler *ClusterReconciler) reconcileJob(ctx context.Context) (ctrl.Res
 				log.Info("Waiting for JobManager pods to terminate before creating replacement JobManager")
 				return requeueResult, nil
 			}
+			if shouldDeleteHighAvailabilityConfigMaps(&observed) {
+				if err := reconciler.deleteHighAvailabilityConfigMaps(ctx); err != nil {
+					log.Error(err, "Failed to delete high availability ConfigMaps")
+					return requeueResult, err
+				}
+			}
 		}
 
 		// Create Flink job submitter
@@ -722,6 +730,65 @@ func (reconciler *ClusterReconciler) reconcileJob(ctx context.Context) (ctrl.Res
 	}
 
 	return ctrl.Result{}, nil
+}
+
+// shouldDeleteHighAvailabilityConfigMaps returns true when the JobManager Deployment of a new revision
+// is about to be created. The HA metadata of its predecessor would make it resume the previous job
+// instead of starting the updated one from the update savepoint. A JobManager Deployment recreated
+// outside of an update keeps the metadata to recover its job.
+func shouldDeleteHighAvailabilityConfigMaps(observed *ObservedClusterState) bool {
+	var cluster = observed.cluster
+	return IsApplicationModeCluster(cluster) &&
+		isJobManagerDeployment(cluster) &&
+		cluster.IsHighAvailabilityEnabled() &&
+		shouldUpdateJob(observed)
+}
+
+// deleteHighAvailabilityConfigMaps deletes the HA ConfigMaps Flink created for the cluster:
+// "<cluster-id>-cluster-config-map" and the per-job "<cluster-id>-<job-id>-config-map".
+func (reconciler *ClusterReconciler) deleteHighAvailabilityConfigMaps(ctx context.Context) error {
+	log := logr.FromContextOrDiscard(ctx)
+	var cluster = reconciler.observed.cluster
+	var clusterID = cluster.GetKubernetesClusterID()
+	var observed = reconciler.observed.flinkNativeConfigMaps
+	if clusterID == "" || observed == nil {
+		return nil
+	}
+
+	var deleted []string
+	for i := range observed.Items {
+		var configMap = &observed.Items[i]
+		if !isHighAvailabilityConfigMapName(cluster, configMap.Name) {
+			continue
+		}
+		var uid = configMap.UID
+		err := reconciler.k8sClient.Delete(ctx, configMap, client.Preconditions{UID: &uid})
+		if errors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		deleted = append(deleted, configMap.Name)
+	}
+	if len(deleted) > 0 {
+		log.Info("Deleted high availability ConfigMaps before creating the JobManager of the new revision", "names", deleted)
+	}
+	return nil
+}
+
+var flinkJobIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+func isHighAvailabilityConfigMapName(cluster *v1beta1.FlinkCluster, name string) bool {
+	if name == cluster.GetHAConfigMapName() {
+		return true
+	}
+	jobID, ok := strings.CutPrefix(name, cluster.GetKubernetesClusterID()+"-")
+	if !ok {
+		return false
+	}
+	jobID, ok = strings.CutSuffix(jobID, "-config-map")
+	return ok && flinkJobIDPattern.MatchString(jobID)
 }
 
 // getDesiredJobWorkload returns the desired workload that runs the job: the JobManager Deployment,

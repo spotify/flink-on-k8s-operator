@@ -452,6 +452,17 @@ kubectl get controllerrevision
 kubectl get controllerrevision <REVISION-NAME> -o yaml
 ```
 
+#### High availability with a JobManager Deployment
+
+For application mode clusters with Kubernetes high availability and `jobManager.deploymentType: Deployment`,
+the operator makes sure an update always starts the job of the new revision from the update savepoint:
+
+- Before it creates the JobManager Deployment of the new revision, and after the previous JobManager pods
+  have terminated, the operator deletes the high availability ConfigMaps of the cluster
+  (`<kubernetes.cluster-id>-cluster-config-map` and `<kubernetes.cluster-id>-<job-id>-config-map`) and logs
+  their names. Otherwise the new JobManager would resume the previous job from that metadata.
+  A JobManager Deployment that is recreated outside of an update keeps the metadata and recovers its job.
+
 ### Control Logging Behavior
 
 The default logging configuration provided by the operator sends logs from JobManager and TaskManager to `stdout`. This

@@ -1401,3 +1401,285 @@ func TestReconcileJobManagerServiceUpdatesInPlaceOnRecreateOnUpdate(t *testing.T
 		})
 	}
 }
+
+const (
+	haTestClusterID = "cluster-ha"
+	haTestJobID     = "0123456789abcdef0123456789abcdef"
+)
+
+// newHATestCluster returns an HA application cluster with a JobManager Deployment whose job was
+// stopped for an update to revision "cluster-next-2".
+func newHATestCluster(jobStatus *v1beta1.JobStatus, revision v1beta1.RevisionStatus) *v1beta1.FlinkCluster {
+	var cluster = newJobManagerDeploymentReconcilerTestCluster(jobStatus, revision)
+	cluster.Spec.FlinkProperties = map[string]string{
+		"high-availability.type":       "kubernetes",
+		"kubernetes.cluster-id":        haTestClusterID,
+		"high-availability.storageDir": "gs://bucket/ha",
+	}
+	return cluster
+}
+
+func newHAUpdateTestCluster() *v1beta1.FlinkCluster {
+	return newHATestCluster(
+		&v1beta1.JobStatus{ID: haTestJobID, State: v1beta1.JobStateUpdating, FinalSavepoint: true},
+		v1beta1.RevisionStatus{CurrentRevision: "cluster-current-1", NextRevision: "cluster-next-2"})
+}
+
+// newFlinkNativeConfigMap returns a ConfigMap with the labels Flink sets on its HA ConfigMaps.
+func newFlinkNativeConfigMap(name string) *corev1.ConfigMap {
+	return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+		Name:      name,
+		Namespace: "default",
+		UID:       types.UID("uid-" + name),
+		Labels:    map[string]string{"app": haTestClusterID, "type": "flink-native-kubernetes"},
+	}}
+}
+
+// newHAReconcilerTest returns a reconciler that observed the given ConfigMaps as the cluster's
+// Flink-native ConfigMaps and wants to create the JobManager Deployment of the next revision.
+func newHAReconcilerTest(
+	t *testing.T,
+	cluster *v1beta1.FlinkCluster,
+	updateState UpdateState,
+	funcs interceptor.Funcs,
+	configMaps ...*corev1.ConfigMap) (*ClusterReconciler, client.WithWatch) {
+	var scheme = runtime.NewScheme()
+	assert.NilError(t, v1beta1.AddToScheme(scheme))
+	assert.NilError(t, appsv1.AddToScheme(scheme))
+	assert.NilError(t, corev1.AddToScheme(scheme))
+
+	var objects = []client.Object{cluster}
+	var observedConfigMaps = &corev1.ConfigMapList{}
+	for _, configMap := range configMaps {
+		objects = append(objects, configMap)
+		observedConfigMaps.Items = append(observedConfigMaps.Items, *configMap.DeepCopy())
+	}
+	var fakeClient = fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(cluster).
+		WithObjects(objects...).
+		WithInterceptorFuncs(funcs).
+		Build()
+	var desired = newJobManagerDeploymentForRevision(getNextRevisionName(&cluster.Status.Revision), "standalone-job")
+	return &ClusterReconciler{
+		k8sClient: fakeClient,
+		recorder:  record.NewFakeRecorder(10),
+		observed: ObservedClusterState{
+			cluster:               cluster,
+			updateState:           updateState,
+			flinkNativeConfigMaps: observedConfigMaps,
+		},
+		desired: model.DesiredClusterState{JmDeployment: desired},
+	}, fakeClient
+}
+
+func configMapExists(t *testing.T, c client.Client, name string) bool {
+	err := c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: name}, &corev1.ConfigMap{})
+	if apierrors.IsNotFound(err) {
+		return false
+	}
+	assert.NilError(t, err)
+	return true
+}
+
+func TestReconcileJobDeletesHAConfigMapsBeforeCreatingJobManagerDeploymentOfNewRevision(t *testing.T) {
+	// given: an update whose old JobManager is gone, with the old HA ConfigMaps and unrelated ones
+	var haConfigMaps = []string{
+		"cluster-ha-cluster-config-map",
+		"cluster-ha-" + haTestJobID + "-config-map",
+		"cluster-ha-fedcba9876543210fedcba9876543210-config-map",
+	}
+	var unrelatedConfigMaps = []string{
+		"cluster-ha-configmap",
+		"cluster-ha-config-map",
+		"cluster-ha-0123456789abcdef0123456789abcde-config-map",
+		"cluster-ha-0123456789ABCDEF0123456789ABCDEF-config-map",
+		"other-cluster-config-map",
+	}
+	var configMaps []*corev1.ConfigMap
+	for _, name := range append(append([]string{}, haConfigMaps...), unrelatedConfigMaps...) {
+		configMaps = append(configMaps, newFlinkNativeConfigMap(name))
+	}
+	var cluster = newHAUpdateTestCluster()
+	var reconciler, fakeClient = newHAReconcilerTest(t, cluster, UpdateStateInProgress, interceptor.Funcs{}, configMaps...)
+
+	// when: the job is reconciled
+	_, err := reconciler.reconcileJob(context.Background())
+	assert.NilError(t, err)
+
+	// then: only the HA ConfigMaps are deleted, the JobManager Deployment is created and an event is recorded
+	for _, name := range haConfigMaps {
+		assert.Assert(t, !configMapExists(t, fakeClient, name), name)
+	}
+	for _, name := range unrelatedConfigMaps {
+		assert.Assert(t, configMapExists(t, fakeClient, name), name)
+	}
+	assert.NilError(t, fakeClient.Get(context.Background(),
+		client.ObjectKeyFromObject(reconciler.desired.JmDeployment), &appsv1.Deployment{}))
+}
+
+func TestReconcileJobKeepsHAConfigMapsWhileOldJobManagerPodsRemain(t *testing.T) {
+	// given: an update whose old JobManager pod is still terminating
+	ctx := context.Background()
+	var cluster = newHAUpdateTestCluster()
+	var reconciler, fakeClient = newHAReconcilerTest(t, cluster, UpdateStateInProgress, interceptor.Funcs{},
+		newFlinkNativeConfigMap("cluster-ha-cluster-config-map"))
+	assert.NilError(t, fakeClient.Create(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "old-jobmanager", Namespace: cluster.Namespace,
+		Labels: map[string]string{"cluster": cluster.Name, "component": "jobmanager"},
+	}}))
+
+	// when: the job is reconciled
+	_, err := reconciler.reconcileJob(ctx)
+	assert.NilError(t, err)
+
+	// then: the old JobManager could still recreate them, so the ConfigMaps are kept for now
+	assert.Assert(t, configMapExists(t, fakeClient, "cluster-ha-cluster-config-map"))
+}
+
+func TestReconcileJobKeepsHAConfigMapsOutsideOfUpdate(t *testing.T) {
+	tests := []struct {
+		name      string
+		jobStatus *v1beta1.JobStatus
+	}{
+		{
+			// The JobManager Deployment of a running job went missing; its replacement recovers the job from HA.
+			name:      "recreated JobManager Deployment",
+			jobStatus: &v1beta1.JobStatus{ID: haTestJobID, State: v1beta1.JobStatePending},
+		},
+		{
+			name:      "first deployment",
+			jobStatus: &v1beta1.JobStatus{State: v1beta1.JobStatePending},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// given: no update in progress
+			var cluster = newHATestCluster(tc.jobStatus,
+				v1beta1.RevisionStatus{CurrentRevision: "cluster-next-2", NextRevision: "cluster-next-2"})
+			var reconciler, fakeClient = newHAReconcilerTest(t, cluster, UpdateStateNoUpdate, interceptor.Funcs{},
+				newFlinkNativeConfigMap("cluster-ha-cluster-config-map"),
+				newFlinkNativeConfigMap("cluster-ha-"+haTestJobID+"-config-map"))
+
+			// when: the job is reconciled
+			_, err := reconciler.reconcileJob(context.Background())
+			assert.NilError(t, err)
+
+			// then: the JobManager Deployment is created and the HA ConfigMaps are kept
+			assert.NilError(t, fakeClient.Get(context.Background(),
+				client.ObjectKeyFromObject(reconciler.desired.JmDeployment), &appsv1.Deployment{}))
+			assert.Assert(t, configMapExists(t, fakeClient, "cluster-ha-cluster-config-map"))
+			assert.Assert(t, configMapExists(t, fakeClient, "cluster-ha-"+haTestJobID+"-config-map"))
+		})
+	}
+}
+
+func TestReconcileJobIgnoresHAConfigMapsAlreadyDeleted(t *testing.T) {
+	// given: an update whose observed HA ConfigMap was already deleted, for example by Flink
+	ctx := context.Background()
+	var configMap = newFlinkNativeConfigMap("cluster-ha-cluster-config-map")
+	var reconciler, fakeClient = newHAReconcilerTest(t, newHAUpdateTestCluster(), UpdateStateInProgress,
+		interceptor.Funcs{}, configMap)
+	assert.NilError(t, fakeClient.Delete(ctx, configMap))
+
+	// when: the job is reconciled
+	_, err := reconciler.reconcileJob(ctx)
+
+	// then: the new JobManager is created
+	assert.NilError(t, err)
+	assert.NilError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(reconciler.desired.JmDeployment), &appsv1.Deployment{}))
+}
+
+func TestReconcileJobDoesNotCreateJobManagerDeploymentWhenHAConfigMapDeletionFails(t *testing.T) {
+	// given: an update whose HA ConfigMap cannot be deleted
+	var cluster = newHAUpdateTestCluster()
+	var funcs = interceptor.Funcs{
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if _, ok := obj.(*corev1.ConfigMap); ok {
+				return fmt.Errorf("delete failed")
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	}
+	var reconciler, fakeClient = newHAReconcilerTest(t, cluster, UpdateStateInProgress, funcs,
+		newFlinkNativeConfigMap("cluster-ha-cluster-config-map"))
+
+	// when: the job is reconciled
+	_, err := reconciler.reconcileJob(context.Background())
+
+	// then: the error is returned and the JobManager is not started on the old HA metadata
+	assert.ErrorContains(t, err, "delete failed")
+	assert.Assert(t, apierrors.IsNotFound(fakeClient.Get(context.Background(),
+		client.ObjectKeyFromObject(reconciler.desired.JmDeployment), &appsv1.Deployment{})))
+	var updated v1beta1.FlinkCluster
+	assert.NilError(t, fakeClient.Get(context.Background(), client.ObjectKeyFromObject(cluster), &updated))
+	assert.Equal(t, updated.Status.Components.Job.DeployTime, "")
+}
+
+func TestReconcileJobCleansHAConfigMapsOnEveryUpdateOfRollback(t *testing.T) {
+	// given: updates A -> B -> A, where the rollback reuses the hash of A with the next revision number
+	ctx := context.Background()
+	var revisions = []v1beta1.RevisionStatus{
+		{CurrentRevision: "cluster-7ccc84f7b6-1", NextRevision: "cluster-5f9c2d81aa-2"},
+		{CurrentRevision: "cluster-5f9c2d81aa-2", NextRevision: "cluster-7ccc84f7b6-3"},
+	}
+	for _, revision := range revisions {
+		var cluster = newHATestCluster(
+			&v1beta1.JobStatus{ID: haTestJobID, State: v1beta1.JobStateUpdating, FinalSavepoint: true}, revision)
+		var reconciler, fakeClient = newHAReconcilerTest(t, cluster, UpdateStateInProgress, interceptor.Funcs{},
+			newFlinkNativeConfigMap("cluster-ha-cluster-config-map"),
+			newFlinkNativeConfigMap("cluster-ha-"+haTestJobID+"-config-map"))
+
+		// when: the job is reconciled
+		_, err := reconciler.reconcileJob(ctx)
+		assert.NilError(t, err)
+
+		// then: the HA ConfigMaps of the previous JobManager are deleted before the new one is created
+		assert.Assert(t, !configMapExists(t, fakeClient, "cluster-ha-cluster-config-map"))
+		assert.Assert(t, !configMapExists(t, fakeClient, "cluster-ha-"+haTestJobID+"-config-map"))
+		assert.NilError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(reconciler.desired.JmDeployment), &appsv1.Deployment{}))
+	}
+}
+
+func TestShouldDeleteHighAvailabilityConfigMaps(t *testing.T) {
+	var scaleRevisions = []*appsv1.ControllerRevision{
+		{Revision: 1, Data: runtime.RawExtension{Raw: []byte(`{"spec":{"taskManager":{"replicas":1}}}`)}},
+		{Revision: 2, Data: runtime.RawExtension{Raw: []byte(`{"spec":{"taskManager":{"replicas":4}}}`)}},
+	}
+	tests := []struct {
+		name   string
+		modify func(observed *ObservedClusterState)
+		want   bool
+	}{
+		{name: "update in progress", want: true},
+		{name: "no update", modify: func(o *ObservedClusterState) { o.updateState = UpdateStateNoUpdate }},
+		{name: "update preparing", modify: func(o *ObservedClusterState) { o.updateState = UpdateStatePreparing }},
+		{name: "scale update", modify: func(o *ObservedClusterState) { o.revisions = scaleRevisions }},
+		{
+			name: "JobManager Job",
+			modify: func(o *ObservedClusterState) {
+				o.cluster.Spec.JobManager.DeploymentType = v1beta1.JobManagerDeploymentTypeJob
+			},
+		},
+		{
+			name:   "high availability disabled",
+			modify: func(o *ObservedClusterState) { o.cluster.Spec.FlinkProperties["high-availability.type"] = "NONE" },
+		},
+		{
+			name: "session cluster",
+			modify: func(o *ObservedClusterState) {
+				var blocking = v1beta1.JobModeBlocking
+				o.cluster.Spec.Job.Mode = &blocking
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var observed = &ObservedClusterState{cluster: newHAUpdateTestCluster(), updateState: UpdateStateInProgress}
+			if tc.modify != nil {
+				tc.modify(observed)
+			}
+			assert.Equal(t, shouldDeleteHighAvailabilityConfigMaps(observed), tc.want)
+		})
+	}
+}
