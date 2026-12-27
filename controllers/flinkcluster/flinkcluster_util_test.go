@@ -467,6 +467,32 @@ func TestGetUpdateStateApplicationModeScaleDoesNotRequireNewJob(t *testing.T) {
 	assert.Equal(t, getUpdateState(&observed), UpdateStateFinished)
 }
 
+func TestIsScaleUpdate(t *testing.T) {
+	var cluster = &v1beta1.FlinkCluster{Spec: v1beta1.FlinkClusterSpec{Job: &v1beta1.JobSpec{}}}
+	var tests = []struct {
+		name     string
+		oldSpec  string
+		newSpec  string
+		expected bool
+	}{
+		{"replicas changed", `{"taskManager":{"replicas":1}}`, `{"taskManager":{"replicas":4}}`, true},
+		{"replicas and another field changed", `{"taskManager":{"replicas":1},"flinkVersion":"1.19"}`, `{"taskManager":{"replicas":4},"flinkVersion":"1.20"}`, false},
+		{"replicas changed and another field added", `{"taskManager":{"replicas":1}}`, `{"taskManager":{"replicas":4},"envVars":[{"name":"A"}]}`, false},
+		{"replicas changed and another field removed", `{"taskManager":{"replicas":1},"envVars":[{"name":"A"}]}`, `{"taskManager":{"replicas":4}}`, false},
+		{"taskManager added", `{}`, `{"taskManager":{"replicas":4}}`, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var revisions = []*appsv1.ControllerRevision{
+				{Revision: 1, Data: runtime.RawExtension{Raw: []byte(`{"spec":` + tt.oldSpec + `}`)}},
+				{Revision: 2, Data: runtime.RawExtension{Raw: []byte(`{"spec":` + tt.newSpec + `}`)}},
+			}
+			assert.Equal(t, isScaleUpdate(revisions, cluster), tt.expected)
+		})
+	}
+}
+
 func TestHasTimeElapsed(t *testing.T) {
 	var tc = &util.TimeConverter{}
 	var timeToCheckStr = "2020-01-01T00:00:00+00:00"

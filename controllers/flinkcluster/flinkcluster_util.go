@@ -532,10 +532,10 @@ func isScaleUpdate(revisions []*appsv1.ControllerRevision, cluster *v1beta1.Flin
 		return false
 	}
 
-	left := tmDiff.Left.(map[string]any)["replicas"]
-	right := tmDiff.Right.(map[string]any)["replicas"]
+	left, leftOk := tmDiff.Left.(map[string]any)
+	right, rightOk := tmDiff.Right.(map[string]any)
 
-	return left != right
+	return leftOk && rightOk && left["replicas"] != right["replicas"]
 }
 
 func shouldUpdateJob(observed *ObservedClusterState) bool {
