@@ -1394,7 +1394,7 @@ func setHadoopConfig(hadoopConfig *v1beta1.HadoopConfig, podSpec *corev1.PodSpec
 }
 
 func setGCPConfig(gcpConfig *v1beta1.GCPConfig, podSpec *corev1.PodSpec) bool {
-	if gcpConfig == nil {
+	if gcpConfig == nil || gcpConfig.ServiceAccount == nil {
 		return false
 	}
 

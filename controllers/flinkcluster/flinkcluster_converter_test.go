@@ -2005,3 +2005,11 @@ func TestApplicationModeJarFileArgs(t *testing.T) {
 func strPtr(s string) *string {
 	return &s
 }
+
+func TestSetGCPConfigWithoutServiceAccount(t *testing.T) {
+	var podSpec = corev1.PodSpec{Containers: []corev1.Container{{Name: "main"}}}
+	var expected = *podSpec.DeepCopy()
+
+	assert.Assert(t, !setGCPConfig(&v1beta1.GCPConfig{}, &podSpec))
+	assert.DeepEqual(t, podSpec, expected)
+}
