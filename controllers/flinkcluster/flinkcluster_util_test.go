@@ -51,12 +51,19 @@ func TestTimeConverter(t *testing.T) {
 
 func TestGetRetryCount(t *testing.T) {
 	var data1 = map[string]string{}
-	var result1, _ = getRetryCount(data1)
+	var result1, err1 = getRetryCount(data1)
+	assert.NilError(t, err1)
 	assert.Equal(t, result1, "1")
 
 	var data2 = map[string]string{"retries": "1"}
-	var result2, _ = getRetryCount(data2)
+	var result2, err2 = getRetryCount(data2)
+	assert.NilError(t, err2)
 	assert.Equal(t, result2, "2")
+
+	var data3 = map[string]string{"retries": "invalid"}
+	var result3, err3 = getRetryCount(data3)
+	assert.Assert(t, err3 != nil)
+	assert.Equal(t, result3, "invalid")
 }
 
 func TestNewRevision(t *testing.T) {
