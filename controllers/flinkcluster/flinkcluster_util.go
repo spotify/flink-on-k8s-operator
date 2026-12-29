@@ -254,7 +254,8 @@ func getRetryCount(data map[string]string) (string, error) {
 	var err error
 	var retries, ok = data["retries"]
 	if ok {
-		retryCount, err := strconv.Atoi(retries)
+		var retryCount int
+		retryCount, err = strconv.Atoi(retries)
 		if err == nil {
 			retryCount++
 			retries = strconv.Itoa(retryCount)
